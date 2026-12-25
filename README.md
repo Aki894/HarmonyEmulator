@@ -19,6 +19,17 @@
 
 ---
 
+## 鸿蒙 PC 原生客户端与 Apple Silicon Metal (Venus) 加速
+
+针对 HarmonyOS 7 PC 形态，本分支额外提供了原生 macOS 虚拟机客户端与 GPU 加速链路（详见 [docs/PC-VENUS-GUIDE.md](docs/PC-VENUS-GUIDE.md)）：
+
+- **Apple Silicon Metal (Mesa Venus) 图形栈**（`native/vulkan/vulkan_swiftshader_ohos.cpp`）：桥接 OHOS 外部内存至 Mesa Venus（失败自动回退 SwiftShader），禁用 ASTC 消除亮紫色块，引入 per-inode 显存复用池消除 `IOAccelerator` 内存泄漏，并改写 `PRESENT_SRC_KHR` 布局修复浏览器 `assert(img->wsi.is_wsi)` 闪退。
+- **原生 macOS 客户端 `HarmonyDesktop.app`**（`native/macos/HarmonyDesktop/`）：基于 `fb.shm` 无锁 seqlock 零拷贝显示与 Metal 双缓冲异步呈现，支持 1:1 原生鼠标/触控板曲线/拖拽/光标同步、双向 UTF-8 剪贴板及无边框全屏。
+- **零 root NAT 网络与 `hdc` 转发**（`native/macos/hmos_slirp_net.c`）：基于 Homebrew `libslirp`，免 `sudo` 提供 HTTP/HTTPS 联网及 `127.0.0.1:5555` `hdc` 直连。
+- **自研 PC initramfs 脚本备份**（`pc-initrd/`）：归档 `init`、`pc-prep.sh`、`qemu_pc.para` 及 `pc-init/*.cfg` 纯文本配置，不包含任何固件或闭源二进制。
+
+---
+
 ## 一键部署（拉完代码即可直接跑）
 
 `./install.sh` 会自动完成全部环境与镜像准备，无需手动拷贝镜像：

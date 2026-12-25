@@ -11,3 +11,5 @@ config.json
 *.tar.zst
 *.sha256
 .DS_Store
+build/pc-out/
+*.o

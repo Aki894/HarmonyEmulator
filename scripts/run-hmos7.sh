@@ -33,11 +33,11 @@ INSTANCES_DIR="${HMOS7_INSTANCES_DIR:-$ROOT/instances}"
 PROF_DIR="$IMAGES_DIR/$PROFILE"
 
 if [ "$PROFILE" = "pc" ]; then
-    DEFAULT_W=1920; DEFAULT_H=1080; DEFAULT_MEM=8192; DEFAULT_DATA_GB=16
+    DEFAULT_W=1920; DEFAULT_H=1200; DEFAULT_MEM=8192; DEFAULT_SMP=8; DEFAULT_DATA_GB=16
     PROVISIONED_IMG="${HMOS7_PROVISIONED_IMG:-$PROF_DIR/userdata-provisioned.img}"
     DONOR_IMGS="${HMOS7_DONOR_IMGS:-$PROF_DIR/donor}"
 else
-    DEFAULT_W=1080; DEFAULT_H=2340; DEFAULT_MEM=6144; DEFAULT_DATA_GB=4
+    DEFAULT_W=1080; DEFAULT_H=2340; DEFAULT_MEM=6144; DEFAULT_SMP=4; DEFAULT_DATA_GB=4
     PROVISIONED_IMG="${HMOS7_PROVISIONED_IMG:-$(resolve_file "$PROF_DIR/userdata-provisioned.img" "$IMAGES_DIR/userdata-provisioned.img" "$IMAGES_DIR/out/userdata-provisioned.img" "$ROOT/images/userdata-provisioned.img" "$ROOT/out/userdata-provisioned.img")}"
     DONOR_IMGS="${HMOS7_DONOR_IMGS:-$(resolve_dir "$PROF_DIR/donor" "$IMAGES_DIR/donor" "$IMAGES_DIR/donor/pura70proplus-7.0.0.107/images" "$ROOT/images/donor" "$ROOT/donor/pura70proplus-7.0.0.107/images")}"
 fi
@@ -54,9 +54,19 @@ HDC_PORT="${HMOS7_HDC_PORT:-5555}"
 SERIAL_PORT="${HMOS7_SERIAL_PORT:-}"
 SHELL_PORT="${HMOS7_SHELL_PORT:-5556}"
 DISPLAY_MODE="${HMOS7_DISPLAY:-none}"   # none | vnc | cocoa (macOS) | gtk | sdl (Linux)
+GPU_MODE="${HMOS7_GPU:-2d}"             # 2d (default) | venus (Apple Silicon KosmicKrisp/Metal)
 VNC_DISPLAY="${HMOS7_VNC_DISPLAY:-21}"
+if [ "$GPU_MODE" = "venus" ]; then
+    DEFAULT_MEM=5120
+    DEFAULT_SMP=4
+    if [ "$PROFILE" = "pc" ]; then
+        # Fit the SDL window in the 891-point usable display height on this Mac.
+        DEFAULT_W=1408
+        DEFAULT_H=880
+    fi
+fi
 MEMORY="${HMOS7_MEMORY:-$DEFAULT_MEM}"
-SMP="${HMOS7_SMP:-4}"
+SMP="${HMOS7_SMP:-$DEFAULT_SMP}"
 WIDTH="${HMOS7_WIDTH:-$DEFAULT_W}"
 HEIGHT="${HMOS7_HEIGHT:-$DEFAULT_H}"
 RESET_DATA="${HMOS7_RESET:-0}"
@@ -124,7 +134,7 @@ case "$DISPLAY_MODE" in
     cocoa) DISPLAY_ARGS=(-display "cocoa,full-grab=off,show-cursor=on,zoom-to-fit=on") ;;
     gtk) DISPLAY_ARGS=(-display "gtk,grab-on-hover=off,show-cursor=on,zoom-to-fit=on") ;;
     sdl) DISPLAY_ARGS=(-display "sdl,show-cursor=on") ;;
-    vnc) DISPLAY_ARGS=(-display "vnc=127.0.0.1:${VNC_DISPLAY}") ;;
+    vnc) DISPLAY_ARGS=(-display "vnc=127.0.0.1:${VNC_DISPLAY},password=on") ;;
     *) echo "Unknown display mode: $DISPLAY_MODE" >&2; exit 2 ;;
 esac
 
@@ -254,9 +264,56 @@ fi
 QMP_SOCK="$INST_DIR/qmp.sock"
 rm -f "$QMP_SOCK"
 
+QEMU_BIN="qemu-system-aarch64"
+GPU_ARGS=(-device "virtio-gpu-pci,xres=${WIDTH},yres=${HEIGHT}")
+if [ "$GPU_MODE" = "venus" ]; then
+    VENUS_ROOT="$ROOT/.cache/qemu-venus/root"
+    export HMOS7_FB_SHM="$INST_DIR/fb.shm"
+    rm -f "$INST_DIR/fb.shm"
+    if [ -x "$VENUS_ROOT/qemu/1.0.30/bin/qemu-system-aarch64" ]; then
+        QEMU_BIN="$VENUS_ROOT/qemu/1.0.30/bin/qemu-system-aarch64"
+        export VK_DRIVER_FILES="$VENUS_ROOT/qemu/1.0.30/share/vulkan/icd.d/libkosmickrisp_icd.json"
+        export VK_ICD_FILENAMES="$VENUS_ROOT/qemu/1.0.30/share/vulkan/icd.d/libkosmickrisp_icd.json"
+        export DYLD_LIBRARY_PATH="$VENUS_ROOT/angle/1.0.18/lib:$VENUS_ROOT/virglrenderer/1.0.45/lib:$VENUS_ROOT/libepoxy/1.0.5/lib:$VENUS_ROOT/qemu/1.0.30/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+        if [ "$RESOLVED_NET" = "user" ]; then
+            if [ -x "$ROOT/bin/hmos-slirp-net" ]; then
+                NET_SOCK="$INST_DIR/net.sock"
+                pkill -f "hmos-slirp-net.*${NET_SOCK}" 2>/dev/null || true
+                rm -f "$NET_SOCK"
+                "$ROOT/bin/hmos-slirp-net" \
+                    --unix "$NET_SOCK" \
+                    --hdc-port "$HDC_PORT" \
+                    --exit-on-eof \
+                    </dev/null >"$INST_DIR/slirp-net.log" 2>&1 &
+                for _ in $(seq 1 20); do
+                    [ -S "$NET_SOCK" ] && break
+                    sleep 0.1
+                done
+                if [ -S "$NET_SOCK" ]; then
+                    NET_ARGS=(
+                        -netdev "stream,id=net0,server=off,addr.type=unix,addr.path=${NET_SOCK}"
+                        -device "virtio-net-pci,netdev=net0,mac=${ETH0_MAC}"
+                    )
+                    echo "hmos7-run: venus QEMU wired to hmos-slirp-net ($NET_SOCK, hdc=127.0.0.1:$HDC_PORT)" >&2
+                else
+                    echo "hmos7-run: WARN hmos-slirp-net failed to create $NET_SOCK; skipping network" >&2
+                    NET_ARGS=()
+                fi
+            else
+                echo "hmos7-run: venus QEMU has no slirp; skipping -netdev user" >&2
+                NET_ARGS=()
+            fi
+        fi
+    fi
+    GPU_ARGS=(-device "virtio-gpu-gl-pci,xres=${WIDTH},yres=${HEIGHT},blob=on,venus=on,hostmem=${HMOS7_HOSTMEM:-4G}")
+    if [ "$DISPLAY_MODE" = "vnc" ] || [ "$DISPLAY_MODE" = "cocoa" ] || [ "$DISPLAY_MODE" = "sdl" ]; then
+        DISPLAY_ARGS=(-display "sdl,gl=es,show-cursor=on")
+    fi
+fi
+
 CMDLINE="console=ttyAMA0,115200 earlycon=pl011,0x09000000 arm64.nopauth enforcing=0 loglevel=7 rdinit=/init ${EXTRA_CMDLINE}"
 
-exec ${PREFIX_CMD[@]+"${PREFIX_CMD[@]}"} qemu-system-aarch64 \
+exec ${PREFIX_CMD[@]+"${PREFIX_CMD[@]}"} "$QEMU_BIN" \
     -machine virt,gic-version=3 \
     "${ACCEL_ARGS[@]}" \
     -smp "$SMP" \
@@ -265,29 +322,32 @@ exec ${PREFIX_CMD[@]+"${PREFIX_CMD[@]}"} qemu-system-aarch64 \
     -initrd "$INITRD" \
     -append "$CMDLINE" \
     "${DISPLAY_ARGS[@]}" \
-    -device "virtio-gpu-pci,xres=${WIDTH},yres=${HEIGHT}" \
+    "${GPU_ARGS[@]}" \
     -device virtio-keyboard-pci \
-    -device virtio-tablet-pci \
+    -device virtio-mouse-pci \
     -device virtio-rng-pci \
     -device virtio-serial-pci \
     -chardev "socket,id=hvc0,host=127.0.0.1,port=${SHELL_PORT},server=on,wait=off" \
     -device virtconsole,chardev=hvc0,name=hmos.shell0 \
-    "${NET_ARGS[@]}" \
+    -chardev "socket,id=hmos_agent,path=${INST_DIR}/agent.sock,server=on,wait=off" \
+    -device "virtserialport,chardev=hmos_agent,name=hmos.agent0" \
+    ${NET_ARGS[@]+"${NET_ARGS[@]}"} \
     ${PEER_ARGS[@]+"${PEER_ARGS[@]}"} \
-    -drive "if=none,id=d_sys,file=${DONOR_IMGS}/system.img,format=raw,readonly=on,file.locking=off" \
-    -device virtio-blk-pci,drive=d_sys \
-    -drive "if=none,id=d_vnd,file=${DONOR_IMGS}/vendor.img,format=raw,readonly=on,file.locking=off" \
-    -device virtio-blk-pci,drive=d_vnd \
-    -drive "if=none,id=d_sp,file=${DONOR_IMGS}/sys_prod.img,format=raw,readonly=on,file.locking=off" \
-    -device virtio-blk-pci,drive=d_sp \
-    -drive "if=none,id=d_cp,file=${DONOR_IMGS}/chip_prod.img,format=raw,readonly=on,file.locking=off" \
-    -device virtio-blk-pci,drive=d_cp \
-    -drive "if=none,id=d_cu,file=${DONOR_IMGS}/cust.img,format=raw,readonly=on,file.locking=off" \
-    -device virtio-blk-pci,drive=d_cu \
-    -drive "if=none,id=d_ov,file=${OVERLAY_IMG},format=raw,readonly=on,file.locking=off" \
-    -device virtio-blk-pci,drive=d_ov \
-    -drive "if=none,id=d_ud,file=${USERDATA_IMG},format=raw" \
-    -device virtio-blk-pci,drive=d_ud \
+    -object iothread,id=io1 \
+    -drive "if=none,id=d_sys,file=${DONOR_IMGS}/system.img,format=raw,readonly=on,file.locking=off,aio=threads" \
+    -device virtio-blk-pci,drive=d_sys,iothread=io1 \
+    -drive "if=none,id=d_vnd,file=${DONOR_IMGS}/vendor.img,format=raw,readonly=on,file.locking=off,aio=threads" \
+    -device virtio-blk-pci,drive=d_vnd,iothread=io1 \
+    -drive "if=none,id=d_sp,file=${DONOR_IMGS}/sys_prod.img,format=raw,readonly=on,file.locking=off,aio=threads" \
+    -device virtio-blk-pci,drive=d_sp,iothread=io1 \
+    -drive "if=none,id=d_cp,file=${DONOR_IMGS}/chip_prod.img,format=raw,readonly=on,file.locking=off,aio=threads" \
+    -device virtio-blk-pci,drive=d_cp,iothread=io1 \
+    -drive "if=none,id=d_cu,file=${DONOR_IMGS}/cust.img,format=raw,readonly=on,file.locking=off,aio=threads" \
+    -device virtio-blk-pci,drive=d_cu,iothread=io1 \
+    -drive "if=none,id=d_ov,file=${OVERLAY_IMG},format=raw,readonly=on,file.locking=off,aio=threads" \
+    -device virtio-blk-pci,drive=d_ov,iothread=io1 \
+    -drive "if=none,id=d_ud,file=${USERDATA_IMG},format=raw,cache=writeback,aio=threads" \
+    -device virtio-blk-pci,drive=d_ud,iothread=io1 \
     -qmp "unix:${QMP_SOCK},server=on,wait=off" \
     "${SERIAL_ARGS[@]}" \
     -monitor none

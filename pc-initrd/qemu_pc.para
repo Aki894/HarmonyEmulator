@@ -1,0 +1,7 @@
+const.aml.oobe_privacy_statement=2
+persist.edc.after_oobe_customization_status=default
+const.boot.oemmode=rd
+persist.multimedia.image.GenAstc.enabled=false
+persist.multimedia.image.AstcHardWareEncode.enabled=false
+persist.multimedia.image.AstcZeroCopy.enabled=false
+persist.rosen.astc.enabled=false
